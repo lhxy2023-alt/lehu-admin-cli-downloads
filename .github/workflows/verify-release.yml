@@ -8,8 +8,9 @@ on:
         required: true
         type: string
 
+# GitHub restricts draft release downloads to callers with repository push access.
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   smoke:
