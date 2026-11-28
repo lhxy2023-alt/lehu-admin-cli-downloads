@@ -1,0 +1,97 @@
+name: Verify employee installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Draft release tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: ${{ matrix.platform }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos
+            arch: arm64
+            runner: macos-15
+          - platform: macos
+            arch: x64
+            runner: macos-15-intel
+          - platform: win
+            arch: x64
+            runner: windows-2025
+          - platform: win
+            arch: arm64
+            runner: windows-11-arm
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.release }}
+      PACKAGE_NAME: lehu-admin-cli-${{ matrix.platform }}-${{ matrix.arch }}.zip
+      PACKAGE_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Install and test on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          root="$RUNNER_TEMP/Lehu CLI QA"
+          mkdir -p "$root"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$PACKAGE_NAME" --pattern SHA256SUMS.txt --dir "$root"
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/verify-release.mjs?ref=$GITHUB_SHA" > "$root/verify-release.mjs"
+          cd "$root"
+          grep "  $PACKAGE_NAME$" SHA256SUMS.txt | shasum -a 256 -c -
+          ditto -x -k "$PACKAGE_NAME" unpacked
+          export HOME="$root/Fake Home" SHELL=/bin/zsh
+          unset ZDOTDIR
+          mkdir -p "$HOME"
+          sh unpacked/install.sh
+          sh unpacked/install.sh
+          test "$(grep -c 'export PATH' "$HOME/.zprofile")" = 1
+          expected="${RELEASE_TAG#v}"
+          PATH=/usr/bin:/bin "$HOME/.local/bin/lehu-admin" --version | grep "$expected"
+          app="$HOME/Library/Application Support/LehuAdminCLI/releases/$expected-$PACKAGE_ARCH"
+          "$app/runtime/node" "$root/verify-release.mjs" "$app/scripts/employee-cli/entry.mjs"
+
+      - name: Install and test on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RELEASE_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid release tag' }
+          $root = Join-Path $env:RUNNER_TEMP 'Lehu CLI QA'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --pattern $env:PACKAGE_NAME --pattern SHA256SUMS.txt --dir $root
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$env:GITHUB_REPOSITORY/contents/verify-release.mjs?ref=$env:GITHUB_SHA" > "$root/verify-release.mjs"
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture download failed' }
+          $archive = Join-Path $root $env:PACKAGE_NAME
+          $checksum = @(Get-Content "$root/SHA256SUMS.txt" | Where-Object { $_.EndsWith("  $env:PACKAGE_NAME") })
+          if ($checksum.Count -ne 1 -or (Get-FileHash $archive -Algorithm SHA256).Hash -ne $checksum[0].Split(' ')[0]) { throw 'Archive checksum differs' }
+          Expand-Archive -Path $archive -DestinationPath "$root/unpacked"
+          $env:LOCALAPPDATA = Join-Path $root 'Fake Local App Data'
+          & "$root/unpacked/Install.cmd"
+          if ($LASTEXITCODE -ne 0) { throw 'Install failed' }
+          & "$root/unpacked/Install.cmd"
+          if ($LASTEXITCODE -ne 0) { throw 'Reinstall failed' }
+          $program = "$env:LOCALAPPDATA/Programs/LehuAdminCLI"
+          $bin = Join-Path $program 'bin'
+          $registry = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+          $userPath = $registry.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          $registry.Dispose()
+          if (@($userPath.Split(';') | Where-Object { $_ -eq $bin }).Count -ne 1) { throw 'PATH entry missing or duplicated' }
+          $env:Path = $bin + ';' + $env:Path
+          $version = $env:RELEASE_TAG.Substring(1)
+          $output = lehu-admin --version
+          if ($LASTEXITCODE -ne 0 -or $output -notlike "*$version*") { throw 'Installed command failed' }
+          $app = "$program/releases/$version-$env:PACKAGE_ARCH"
+          & "$app/runtime/node.exe" "$root/verify-release.mjs" "$app/scripts/employee-cli/entry.mjs"
+          if ($LASTEXITCODE -ne 0) { throw 'Runtime check failed' }
